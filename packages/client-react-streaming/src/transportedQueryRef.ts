@@ -1,10 +1,16 @@
 import { unwrapQueryRef, wrapQueryRef } from "@apollo/client/react/internal";
 import {
   readFromReadableStream,
+  replayReceivedEvents,
   teeToReadableStream,
 } from "./ReadableStreamLink.js";
 import { skipDataTransport } from "./DataTransportAbstraction/index.js";
 import type { ReadableStreamLinkEvent } from "./ReadableStreamLink.js";
+import {
+  readEventChain,
+  streamToEventChain,
+  type EventChain,
+} from "./eventChain.js";
 import type { QueryRef } from "@apollo/client/react";
 import { useApolloClient } from "@apollo/client/react";
 import type {
@@ -27,6 +33,7 @@ import {
 import { InternalQueryReference } from "@apollo/client/react/internal";
 import { invariant } from "@apollo/client/utilities/invariant";
 import { __DEV__ } from "@apollo/client/utilities/environment";
+import { createFulfilledPromise } from "@apollo/client/utilities/internal";
 import { Kind, visit } from "graphql";
 
 type RestrictedPreloadOptions = {
@@ -80,6 +87,21 @@ export interface TransportedQueryRef<
     queryKey: string;
   };
 }
+
+/**
+ * A `TransportedQueryRef` that carries its events as a chain of promises instead
+ * of a stream, so that events that have already been received can be replayed
+ * synchronously.
+ */
+type ChainedQueryRef = {
+  $__apollo_queryRef: Omit<
+    TransportedQueryRef["$__apollo_queryRef"],
+    "stream"
+  > & {
+    stream?: never;
+    eventChain: EventChain;
+  };
+};
 
 /** @public */
 export interface PreloadTransportedQueryFunction {
@@ -214,26 +236,66 @@ function createTransportedQueryRef<
   };
 }
 
+/**
+ * Replaces the stream of a `TransportedQueryRef` with a chain of promises.
+ * Only for transports that keep promises intact, like React Server Components.
+ *
+ * **modifies the object in place**
+ */
+export function replaceStreamWithEventChain(
+  queryRef: TransportedQueryRef<any, any>
+) {
+  const { stream, ...rest } = queryRef.$__apollo_queryRef;
+  (queryRef as unknown as ChainedQueryRef).$__apollo_queryRef = {
+    ...rest,
+    eventChain: streamToEventChain(stream),
+  };
+}
+
+function readTransportedEvents({
+  $__apollo_queryRef: transported,
+}: TransportedQueryRef | ChainedQueryRef) {
+  return "eventChain" in transported
+    ? readEventChain(transported.eventChain)
+    : {
+        receivedEvents: [],
+        stream: transported.stream.pipeThrough(
+          new JSONDecodeStream<ReadableStreamLinkEvent>()
+        ),
+      };
+}
+
 /** @public */
 export function reviveTransportedQueryRef(
   queryRef: TransportedQueryRef,
   client: ApolloClient
 ): asserts queryRef is TransportedQueryRef & ReturnType<typeof wrapQueryRef> {
   if (unwrapQueryRef(queryRef)) return;
-  const {
-    $__apollo_queryRef: { options, stream },
-  } = queryRef;
-  const hydratedOptions = deserializeOptions(options);
+  const hydratedOptions = deserializeOptions(
+    queryRef.$__apollo_queryRef.options
+  );
+  const { receivedEvents, stream } = readTransportedEvents(queryRef);
   const internalQueryRef = getInternalQueryRef(client, hydratedOptions, {
     ...hydratedOptions,
     fetchPolicy: "network-only",
     context: skipDataTransport(
-      readFromReadableStream(stream.pipeThrough(new JSONDecodeStream()), {
-        ...hydratedOptions.context,
-        queryDeduplication: true,
-      })
+      replayReceivedEvents(
+        receivedEvents,
+        readFromReadableStream(stream, {
+          ...hydratedOptions.context,
+          queryDeduplication: true,
+        })
+      )
     ),
   });
+  if (
+    internalQueryRef.promise.status === "pending" &&
+    internalQueryRef.result.data
+  ) {
+    // The replay has already resolved this promise, but its `status` only changes
+    // in a microtask. Until then, `useReadQuery` would suspend.
+    internalQueryRef.promise = createFulfilledPromise(internalQueryRef.result);
+  }
   Object.assign(queryRef, wrapQueryRef(internalQueryRef));
 }
 

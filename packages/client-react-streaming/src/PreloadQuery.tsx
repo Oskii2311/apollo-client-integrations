@@ -11,7 +11,10 @@ import type {
   PreloadTransportedQueryOptions,
   TransportedQueryRef,
 } from "./transportedQueryRef.js";
-import { createTransportedQueryPreloader } from "./transportedQueryRef.js";
+import {
+  createTransportedQueryPreloader,
+  replaceStreamWithEventChain,
+} from "./transportedQueryRef.js";
 
 /** @deprecated use `PreloadQuery.Options` instead */
 export type PreloadQueryOptions<
@@ -56,6 +59,7 @@ export async function PreloadQuery<
     query,
     transportedOptions as PreloadTransportedQueryOptions<TData, TVariables>
   );
+  replaceStreamWithEventChain(queryRef);
 
   return (
     <SimulatePreloadedQuery<TData> queryRef={queryRef}>

@@ -64,6 +64,61 @@ test.describe("PreloadQuery", () => {
         }
       );
 
+      test(
+        "received data stays visible when React recovers from a hydration mismatch",
+        {
+          tag: ["@nextjs"],
+        },
+        async ({ page }) => {
+          page.allowErrors?.();
+          // hold back all scripts until the HTML, including the data, has been
+          // streamed, so hydration starts after the data has been received
+          let releaseScripts!: () => void;
+          const scriptsReleased = new Promise<void>(
+            (resolve) => (releaseScripts = resolve)
+          );
+          await page.route("**/_next/static/**", async (route) => {
+            await scriptsReleased;
+            await route.continue();
+          });
+          // `innerText` ignores hidden content
+          await page.addInitScript(() => {
+            let wasVisible = false;
+            new MutationObserver(() => {
+              const visible = !!document.body?.innerText.includes(
+                "Soft Warm Apollo Beanie"
+              );
+              if (wasVisible && !visible) {
+                (window as any).contentDisappeared = true;
+              }
+              wasVisible ||= visible;
+            }).observe(document, {
+              attributes: true,
+              childList: true,
+              subtree: true,
+            });
+          });
+
+          const response = await page.goto(
+            `${base}/${path}?mismatch=true&errorIn=${otherEnvs}`,
+            { waitUntil: "commit" }
+          );
+          await expect(page.getByText("Soft Warm Apollo Beanie")).toBeVisible();
+          await expect(page.getByText("server text")).toBeVisible();
+          await response!.finished();
+          releaseScripts();
+
+          await expect(page.getByText("client text")).toBeVisible();
+          await expect(page.getByText("Soft Warm Apollo Beanie")).toBeVisible();
+          await expect(
+            page.getByText(`Queried in ${originatesIn} environment`)
+          ).toBeVisible();
+          expect(
+            await page.evaluate(() => (window as any).contentDisappeared)
+          ).toBeUndefined();
+        }
+      );
+
       if (path === "queryRef-useReadQuery") {
         // this only works for `useReadQuery`, because `useSuspenseQuery` won't attach
         // to the exact same suspenseCache entry and as a result, it won't get the

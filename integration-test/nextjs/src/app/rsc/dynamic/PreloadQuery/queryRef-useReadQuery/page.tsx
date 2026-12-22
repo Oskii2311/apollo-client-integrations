@@ -1,5 +1,6 @@
 import { ApolloWrapper } from "@/app/cc/ApolloWrapper";
 import { ClientChild } from "./ClientChild";
+import { HydrationMismatch } from "../HydrationMismatch";
 import { QUERY } from "@integration-test/shared/queries";
 
 export const dynamic = "force-dynamic";
@@ -9,6 +10,7 @@ import { Suspense } from "react";
 export default async function Page({ searchParams }: { searchParams?: any }) {
   return (
     <ApolloWrapper>
+      {(await searchParams)?.mismatch && <HydrationMismatch />}
       <PreloadQuery
         query={QUERY}
         context={{

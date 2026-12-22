@@ -24,12 +24,14 @@ type OnLinkHitFunction =
 interface InternalContext {
   [teeToReadableStreamKey]?: OnLinkHitFunction;
   [readFromReadableStreamKey]?: ReadableStream<ReadableStreamLinkEvent>;
+  [receivedEventsKey]?: ReadableStreamLinkEvent[];
 }
 
 const teeToReadableStreamKey = Symbol.for(
   "apollo.tee.readableStreamController"
 );
 const readFromReadableStreamKey = Symbol.for("apollo.read.readableStream");
+const receivedEventsKey = Symbol.for("apollo.read.receivedEvents");
 
 /**
  * Apply to a context that will be passed to a link chain containing `TeeToReadableStreamLink`.
@@ -54,6 +56,19 @@ export function readFromReadableStream<T extends Record<string, any>>(
 ): T & InternalContext {
   return Object.assign(context, {
     [readFromReadableStreamKey]: readableStream,
+  });
+}
+
+/**
+ * Apply in addition to `readFromReadableStream` to synchronously replay events
+ * that have already been received before reading from the stream.
+ */
+export function replayReceivedEvents<T extends Record<string, any>>(
+  receivedEvents: ReadableStreamLinkEvent[],
+  context: T
+): T & InternalContext {
+  return Object.assign(context, {
+    [receivedEventsKey]: receivedEvents,
   });
 }
 
@@ -149,6 +164,14 @@ export class ReadFromReadableStreamLink extends ApolloLink {
             return () => subscription.unsubscribe();
           }
           let forwarded = false;
+          let onAbort = () => {
+            aborted = true;
+            reader.cancel();
+          };
+
+          for (const event of context[receivedEventsKey] ?? []) {
+            handleEvent(event);
+          }
           consume(reader).finally(() => {
             // in case the stream ends without a `completed` event we still need to close the observer
             // to avoid an the observable never being removed from `inFlightLinkObservables`
@@ -156,10 +179,6 @@ export class ReadFromReadableStreamLink extends ApolloLink {
               observer.complete();
             }
           });
-          let onAbort = () => {
-            aborted = true;
-            reader.cancel();
-          };
 
           return () => onAbort();
 
@@ -173,33 +192,36 @@ export class ReadFromReadableStreamLink extends ApolloLink {
               event = await reader.read();
               if (aborted) break;
               if (event.value) {
-                switch (event.value.type) {
-                  case "next":
-                    observer.next(event.value.value);
-                    break;
-                  case "completed":
-                    observer.complete();
-                    break;
-                  case "error":
-                    // in case a network error happened on the sending side,
-                    if (process.env.REACT_ENV === "ssr") {
-                      // we want to fail SSR for this tree
-                      observer.error(
-                        new Error(
-                          "Error from event stream. Redacted for security concerns."
-                        )
-                      );
-                    } else {
-                      // we want to retry the operation on the receiving side
-                      onAbort();
-                      forwarded = true;
-                      const subscription =
-                        forward(operation).subscribe(observer);
-                      onAbort = () => subscription.unsubscribe();
-                    }
-                    break;
-                }
+                handleEvent(event.value);
               }
+            }
+          }
+
+          function handleEvent(event: ReadableStreamLinkEvent) {
+            switch (event.type) {
+              case "next":
+                observer.next(event.value);
+                break;
+              case "completed":
+                observer.complete();
+                break;
+              case "error":
+                // in case a network error happened on the sending side,
+                if (process.env.REACT_ENV === "ssr") {
+                  // we want to fail SSR for this tree
+                  observer.error(
+                    new Error(
+                      "Error from event stream. Redacted for security concerns."
+                    )
+                  );
+                } else {
+                  // we want to retry the operation on the receiving side
+                  onAbort();
+                  forwarded = true;
+                  const subscription = forward(operation).subscribe(observer);
+                  onAbort = () => subscription.unsubscribe();
+                }
+                break;
             }
           }
         });
